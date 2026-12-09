@@ -1,4 +1,4 @@
-#! /usr/bin/bash
+#!/usr/bin/env bash
 
 # ANSI Color Codes
 RED='\033[0;31m'
@@ -50,7 +50,10 @@ echo ""
 echo -e "${INFO} Finding python installation..."
 python=python3
 
-if type "python3" > /dev/null; then
+if [ -n "$FS42_PYTHON" ]; then
+    echo -e "${CHECK} FS42_PYTHON is set - using that"
+    python=$FS42_PYTHON
+elif type "python3" > /dev/null; then
     echo -e "${CHECK} Found python3 - using that"
     python=python3
 elif type "python" > /dev/null; then
@@ -95,7 +98,39 @@ fi
 
 echo ""
 echo -e "${INFO} Installing python modules..."
-pip install -r install/requirements.in
+
+# Install packages one at a time and track failures
+failed_packages=""
+while IFS= read -r package || [ -n "$package" ]; do
+  # skipping blank lines
+  [[ -z "$package" || "$package" =~ ^[[:space:]]*# ]] && continue
+
+  echo -e "${INFO} Installing ${CYAN}$package${NC}..."
+  if pip install "$package"; then
+    echo -e "${CHECK} Installed $package"
+  else
+    echo -e "${WARN} Failed to install $package - continuing with other packages"
+    failed_packages="${failed_packages}  • $package\n"
+  fi
+done < install/requirements.in
+
+if [ -n "$failed_packages" ]; then
+  echo ""
+  echo -e "${WARN} The following packages failed to install:"
+  echo -e "$failed_packages"
+  echo -e "${WARN} You may need to install these manually or find alternatives for your platform"
+fi
+
+echo ""
+echo -e "${INFO} Checking API security..."
+
+# runs before the folders are created - a missing runtime db is part of how it spots a new install
+# docker images set this up when the container starts instead, since confs/ is mounted then
+if [ -n "$FS42_SKIP_API_KEY_SETUP" ] || [ -f /.dockerenv ]; then
+  echo -e "${INFO} Skipping API key setup here - it runs when the container starts"
+else
+  $python -m fs42.api_key_setup
+fi
 
 echo ""
 echo -e "${INFO} Creating folders..."
@@ -126,6 +161,18 @@ if [ $files_copied -eq 0 ]; then
   echo -e "${INFO} All runtime files already exist"
 fi
 
+# Copy logo_images folder if it doesn't exist
+if [ -d "runtime/logo_images" ]; then
+  echo -e "${CHECK} logo_images folder already exists - skipping"
+else
+  if [ -d "docs/logo_images" ]; then
+    cp -r "docs/logo_images" runtime/
+    echo -e "${CHECK} Copied logo_images folder"
+  else
+    echo -e "${WARN} logo_images folder not found in docs/ - skipping"
+  fi
+fi
+
 if [ ! -f runtime/channel.socket ]; then
   touch runtime/channel.socket
   echo -e "${CHECK} Channel socket created"
@@ -146,8 +193,12 @@ echo -e "${CYAN}═════════════════════�
 echo -e "${GREEN}✓ Installation is complete!${NC}"
 echo -e "${CYAN}════════════════════════════════════════════════${NC}"
 echo ""
-echo -e "${INFO} You can find example configurations in ${CYAN}confs/examples${NC}"
-echo -e "${INFO} Visit the wiki for details ${CYAN}https://github.com/shane-mason/FieldStation42/wiki${NC}"
+echo -e "${INFO} You can find example configurations in ${CYAN}docs/examples${NC}"
+echo -e "${INFO} API security settings (api_key) are in ${CYAN}confs/main_config.json${NC} - see ${CYAN}docs/API_SECURITY.md${NC}"
+echo -e "${INFO} Visit the site for details ${CYAN}https://fieldstation42.com${NC}"
+echo ""
+echo -e "${INFO} To set up FieldStation42 as auto-starting systemd services:"
+echo -e "       ${CYAN}bash install/install_services.sh${NC}"
 echo ""
 echo -e "${WARN} NOTE: If you want to use web type channels on Raspberry Pi Bookworm,"
 echo -e "       you will also need to run:"

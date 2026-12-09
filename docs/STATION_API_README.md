@@ -17,7 +17,7 @@ pip install jsonschema
 
 Or use the project installer to pick up all dependencies:
 ```bash
-pip install -r install/requirements.txt
+pip install -r install/requirements.in
 ```
 
 ## Base URL
@@ -25,6 +25,8 @@ pip install -r install/requirements.txt
 ```
 http://localhost:4242/stations
 ```
+
+If `api_key` is set in `confs/main_config.json`, every request must include it. For example, add `-H "X-API-Key: YOUR_KEY"` to the curl commands below. See [API_SECURITY.md](API_SECURITY.md).
 
 ## Endpoints
 
@@ -351,6 +353,37 @@ For complete details on all available configuration options, see:
     "monday": {
       "20": {"tags": "sitcom"},
       "21": {"tags": "drama"}
+    },
+    "tuesday": "monday",
+    "wednesday": "monday",
+    "thursday": "monday",
+    "friday": "monday",
+    "saturday": {},
+    "sunday": {}
+  }
+}
+```
+
+### Channel with Tag Overrides
+
+```json
+{
+  "station_conf": {
+    "network_name": "Sitcom Central",
+    "channel_number": 10,
+    "network_type": "standard",
+    "schedule_increment": 30,
+    "tag_overrides": {
+      "sitcoms/friends": {
+        "start_bump": "extra/friends_start.mp4",
+        "end_bump": "extra/friends_end.mp4",
+        "bump_dir": "extra/friends_bumps",
+        "commercial_dir": "extra/friends_commercials",
+        "break_strategy": "end"
+      }
+    },
+    "monday": {
+      "20": {"tags": "sitcoms"}
     },
     "tuesday": "monday",
     "wednesday": "monday",

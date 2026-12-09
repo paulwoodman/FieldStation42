@@ -1,6 +1,8 @@
 import os
 import sys
 import datetime
+import glob
+import random
 
 sys.path.append(os.getcwd())
 
@@ -36,6 +38,7 @@ class GuideWindowConf:
 
         self.network_font_family = "Arial"
         self.network_font_size = 12
+        self.network_width_divisor = 6.0
 
         self.schedule_font_family = "Arial"
         self.schedule_font_size = 12
@@ -57,14 +60,42 @@ class GuideWindowConf:
 
         self.scroll_speed = 1.0
 
+        # Ratio of top section height to total height (0.0 to 1.0)
+        # 0.5 = 50/50 split, 0.3 = 30% top / 70% bottom, etc.
+        self.top_section_ratio = 0.5
+
+        # Row height constraints for responsive sizing
+        self.target_row_height = 60  # Target height for schedule rows
+        self.min_row_height = 40     # Minimum height for schedule rows
+        self.max_row_height = 80     # Maximum height for schedule rows
+
         self._calc_internals()
 
     def _calc_internals(self):
         self.half_h = self.height / 2
         self.half_w = self.width / 2
-        self.network_w = self.width / 6
+
+        # Calculate section heights based on configurable ratio
+        self.top_section_height = self.height * self.top_section_ratio
+        self.bottom_section_height = self.height * (1.0 - self.top_section_ratio)
+
+        self.network_w = self.width / self.network_width_divisor
         self.sched_w = (self.width - self.network_w) / self.schedule_col_count
-        self.sched_h = self.half_h / (1 + self.schedule_row_count)
+
+        # Calculate responsive row height with constraints
+        # First, calculate how much space is available for rows (minus the header row)
+        available_height = self.bottom_section_height
+
+        # Try to use target row height for header + rows
+        total_rows = 1 + self.schedule_row_count  # 1 header + schedule rows
+        calculated_height = available_height / total_rows
+
+        # Constrain row height to min/max bounds
+        self.sched_h = max(self.min_row_height, min(self.max_row_height, calculated_height))
+
+        # Calculate how many visible rows we can actually fit
+        self.visible_row_count = int((available_height - self.sched_h) / self.sched_h)
+
         self._message_font = (self.message_font_family, self.message_font_size)
         self._schedule_font = (self.schedule_font_family, self.schedule_font_size)
         self._network_font = (self.network_font_family, self.network_font_size)
@@ -80,8 +111,25 @@ class GuideWindowConf:
         """Note: this should only be called from the startup checker since it merges the conf again"""
         self.merge_config(merge_conf)
         to_check = self.images.copy()
-        if self.play_sound:
-            to_check.append(self.sound_to_play) 
+
+        # Check sound_to_play - can be a string (file or directory) or a list of files
+        if self.play_sound and self.sound_to_play:
+            if isinstance(self.sound_to_play, list):
+                # It's a list - check each file
+                for sound_file in self.sound_to_play:
+                    to_check.append(sound_file)
+            elif isinstance(self.sound_to_play, str):
+                # It's a string - could be a file or directory
+                if os.path.isdir(self.sound_to_play):
+                    # Directory path - check if it has any mp3 files
+                    mp3_files = glob.glob(os.path.join(self.sound_to_play, "*.mp3"))
+                    if not mp3_files:
+                        errors = [f"Guide channel directory {self.sound_to_play} exists but contains no .mp3 files"]
+                        return errors
+                else:
+                    # Single file path - add to check list
+                    to_check.append(self.sound_to_play)
+
         errors = []
         for fp in to_check:
             if not os.path.exists(fp):
@@ -108,9 +156,9 @@ class AdFrame(tk.Frame):
     def __init__(self, parent, conf):
         super().__init__(parent, bg=conf.top_bg)
 
-        self.lbl_v = tk.Label(self, text="Video Placeholder", bg="black", fg="white")
+        self.lbl_v = tk.Label(self, text="Video Placeholder", bg=conf.top_bg, fg="white")
 
-        self.lbl_v.place(x=conf.pad, y=conf.pad, width=conf.half_w - conf.pad * 2, height=conf.half_h - conf.pad * 2)
+        self.lbl_v.place(x=conf.pad, y=conf.pad, width=conf.half_w - conf.pad * 2, height=conf.top_section_height - conf.pad * 2)
 
         self.photo = None
         self.image_index = 0
@@ -119,10 +167,10 @@ class AdFrame(tk.Frame):
             self, text="This is the message\nplaceholder", bg=conf.top_bg, fg="white", font=conf._message_font
         )
         self.lbl_messages.place(
-            x=conf.pad + conf.half_w, y=conf.pad, width=conf.half_w - conf.pad * 2, height=conf.half_h - conf.pad * 2
+            x=conf.pad + conf.half_w, y=conf.pad, width=conf.half_w - conf.pad * 2, height=conf.top_section_height - conf.pad * 2
         )
 
-        self.place(x=0, y=0, height=conf.height / 2, width=conf.width)
+        self.place(x=0, y=0, height=conf.top_section_height, width=conf.width)
         self.conf = conf
         self.message_index = 0
         self.rotate_message()
@@ -137,10 +185,13 @@ class AdFrame(tk.Frame):
         if len(self.conf.images):
             try:
                 as_img = Image.open(self.conf.images[self.image_index])
-                resized = as_img.resize(
-                    (int(self.conf.half_w - self.conf.pad * 2), int(self.conf.half_h - self.conf.pad * 2))
-                )
-                self.photo = ImageTk.PhotoImage(resized)
+                # Calculate maximum size for the image area
+                max_width = int(self.conf.half_w - self.conf.pad * 2)
+                max_height = int(self.conf.top_section_height - self.conf.pad * 2)
+
+                # Use thumbnail to preserve aspect ratio (fits within max size)
+                as_img.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
+                self.photo = ImageTk.PhotoImage(as_img)
 
                 self.lbl_v.configure(image=self.photo)
 
@@ -156,17 +207,27 @@ class AdFrame(tk.Frame):
 
 
 class ScheduleFrame(tk.Frame):
-    def __init__(self, parent, conf):
+    def __init__(self, parent, conf, tuning_in=True):
         super().__init__(parent, bg=conf.bottom_bg)
         self.parent = parent
         self.conf = conf
-        self.populate_frame()
-        self.place(x=0, y=conf.half_h, height=conf.half_h, width=conf.width)
-        self.start_time = datetime.datetime.now()
 
-    def populate_frame(self):
-        gb = GuideBuilder()
-        
+        self.build_header()
+        self.build_footer_overlay()
+        self.update_time()
+
+        self.build_schedule()
+
+        if tuning_in:
+            # Skip the blank lead-in on first tune-in so content shows right away.
+            self.canvas.yview_moveto(self.content_start_y / self.canvas_h)
+            self.footer_overlay.lower(self.canvas)
+
+        self.place(x=0, y=conf.top_section_height, height=conf.bottom_section_height, width=conf.width)
+        self.start_time = datetime.datetime.now()
+        self.after(1000, self.scroll_canvas_view)
+
+    def build_header(self):
         self.lbl_current_time = tk.Label(
             self,
             text="Network",
@@ -178,12 +239,13 @@ class ScheduleFrame(tk.Frame):
         )
         self.lbl_current_time.place(x=0, y=0, height=self.conf.sched_h, width=self.conf.network_w)
 
+
+        self.time_slot_labels = []
         l_offset = self.conf.network_w
-        view = gb.build_view(normalize=self.conf.normalize_titles)
-        for timing in view["timings"]:
+        for _ in range(self.conf.schedule_col_count):
             lbl_time_slot = tk.Label(
                 self,
-                text=timing,
+                text="",
                 bg=self.conf.bottom_bg,
                 fg=self.conf.schedule_highlight_fg,
                 font=self.conf._schedule_font,
@@ -191,28 +253,61 @@ class ScheduleFrame(tk.Frame):
                 relief=self.conf.schedule_border_relief,
             )
             lbl_time_slot.place(x=l_offset, y=0, height=self.conf.sched_h, width=self.conf.sched_w)
-
+            self.time_slot_labels.append(lbl_time_slot)
             l_offset += self.conf.sched_w
 
-        canvas_h = (
-            self.conf.sched_h * len(view["rows"]) + self.conf.footer_height * len(self.conf.footer_messages) + 200
+    def build_footer_overlay(self):
+        viewport_h = self.conf.bottom_section_height - self.conf.sched_h
+        self.footer_overlay = tk.Frame(self, bg=self.conf.bottom_bg)
+        self.footer_overlay.place(x=0, y=self.conf.sched_h, width=self.conf.width, height=viewport_h)
+        self.footer_label = tk.Label(
+            self.footer_overlay,
+            text="",
+            bg=self.conf.bottom_bg,
+            fg=self.conf.message_fg,
+            font=self.conf._message_font,
+            justify="center",
         )
+        self.footer_label.place(relx=0.5, rely=0.5, anchor="center")
+
+    def build_schedule(self):
+
+        if hasattr(self, "canvas"):
+            self.canvas.destroy()
+
+        gb = GuideBuilder()
+        view = gb.build_view(normalize=self.conf.normalize_titles)
+
+        for lbl, timing in zip(self.time_slot_labels, view["timings"]):
+            lbl.config(text=timing)
+
+        viewport_h = self.conf.bottom_section_height - self.conf.sched_h
+
+
+        self.content_start_y = viewport_h
+        self.canvas_h = self.content_start_y + len(view["rows"]) * self.conf.sched_h + viewport_h
+
         self.canvas = tk.Canvas(
             self,
-            bg="green",
-            height=self.conf.half_h - self.conf.sched_h,
+            bg=self.conf.bottom_bg,
+            height=viewport_h,
             width=self.conf.width,
-            scrollregion=(0, 0, canvas_h, self.conf.width),
+            scrollregion=(0, 0, self.canvas_h, self.conf.width),
+            borderwidth=0,
+            highlightthickness=0,
+            yscrollincrement=1,
         )
         self.canvas.place(x=0, y=self.conf.sched_h)
 
         # Initialize scroll speed (1.0 = normal speed, 0 = no scrolling)
         self.scroll_speed = self.conf.scroll_speed
+        self.scroll_pps = 0.01 * self.canvas_h * self.scroll_speed
+        self.scroll_accum = 0.0
 
-        self.scroll_frame = tk.Frame(self.canvas, width=self.conf.width, height=canvas_h, bg=self.conf.bottom_bg)
+        self.scroll_frame = tk.Frame(self.canvas, width=self.conf.width, height=self.canvas_h, bg=self.conf.bottom_bg)
 
         x_offset = 0
-        y_offset = 0
+        y_offset = self.content_start_y
         for r in range(len(view["rows"])):
             x_offset = 0
             row = view["rows"][r]
@@ -229,7 +324,6 @@ class ScheduleFrame(tk.Frame):
             )
 
             channel_label.place(x=x_offset, y=y_offset, height=int(self.conf.sched_h), width=int(self.conf.network_w))
-            self.update_time()
 
             x_offset = self.conf.network_w
 
@@ -253,28 +347,9 @@ class ScheduleFrame(tk.Frame):
 
             y_offset += self.conf.sched_h
 
-        self.scroll_frame_id = self.canvas.create_window((0, 0), window=self.scroll_frame, anchor=tk.NW)
-        self.after(1000, self.scroll_canvas_view)
-
-        f0, f1 = self.conf.footer_messages
-
-        y_offset = (len(view["rows"]) + 1) * self.conf.sched_h
-
-        for msg in self.conf.footer_messages:
-            # labels that go at the bottom
-            lbl_footer = tk.Label(
-                self.scroll_frame,
-                text=msg,
-                bg=self.conf.bottom_bg,
-                fg=self.conf.message_fg,
-                font=self.conf._message_font,
-            )
-            lbl_footer.place(
-                x=self.conf.pad, y=y_offset, height=self.conf.footer_height, width=self.conf.width - self.conf.pad * 2
-            )
-
-        # canvas.yview_moveto(.9)
+        self.canvas.create_window((0, 0), window=self.scroll_frame, anchor=tk.NW)
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self.footer_overlay.tkraise()
 
     def scroll_canvas_view(self):
         # If scroll speed is zero, don't scroll at all
@@ -284,42 +359,44 @@ class ScheduleFrame(tk.Frame):
 
         # get the current bounds
         top, bottom = self.canvas.yview()
-        # print(bottom)
         if bottom >= 1.0:
-            diff = datetime.datetime.now() - self.start_time
-            # check to see if its been more than a minute since we started
-            if diff > datetime.timedelta(minutes=1):
-                self.refresh()
-                return
-            else:
-                # Cool slide transition: animate back to top
-                self.slide_to_top(steps=20, current_step=0)
-                return
-        else:
-            # Continue scrolling up (moving view down in content)
-            self.canvas.yview_moveto(top + 0.001)
 
-        # Calculate delay based on scroll speed (higher speed = shorter delay)
-        delay = int(100 / self.scroll_speed) if self.scroll_speed > 0 else 100
+            self.start_pause()
+            return
+
+        # Tk can only scroll whole pixels, so carry the fractional remainder between ticks
+        delay = max(16, round(1000 / self.scroll_pps))
+        self.scroll_accum += self.scroll_pps * delay / 1000
+        step = int(self.scroll_accum)
+        if step:
+            self.canvas.yview_scroll(step, "units")
+            self.scroll_accum -= step
+
         self.after(delay, self.scroll_canvas_view)
 
-    def slide_to_top(self, steps, current_step):
-        if current_step >= steps:
-            # Animation complete, resume normal scrolling
-            self.canvas.yview_moveto(0.0)
-            self.after(100, self.scroll_canvas_view)
-            return
-        
-        # Calculate eased position (ease-out effect)
-        progress = current_step / steps
-        eased_progress = 1 - (1 - progress) ** 3  # cubic ease-out
-        
-        # Animate from current position (1.0) to top (0.0)
-        current_pos = 1.0 - eased_progress
-        self.canvas.yview_moveto(current_pos)
-        
-        # Continue animation
-        self.after(50, lambda: self.slide_to_top(steps, current_step + 1))
+    def start_pause(self):
+        # Cover the canvas and show a random footer message for a beat.
+        self.footer_label.config(text=random.choice(self.conf.footer_messages))
+        self.footer_overlay.tkraise()
+        self.after(2500, self.clear_pause_message)
+
+    def clear_pause_message(self):
+        # Swap to a plain blue screen (still covering the canvas) before looping.
+        self.footer_label.config(text="")
+        self.after(1000, self.end_pause)
+
+    def end_pause(self):
+        # check to see if its been more than a minute since we started
+        diff = datetime.datetime.now() - self.start_time
+        if diff > datetime.timedelta(minutes=1):
+
+            self.build_schedule()
+            self.start_time = datetime.datetime.now()
+
+        self.canvas.yview_moveto(0.0)
+        self.scroll_accum = 0.0
+        self.footer_overlay.lower(self.canvas)
+        self.after(100, self.scroll_canvas_view)
 
     def update_time(self):
         time_f = StationManager().server_conf["time_format"]
@@ -328,14 +405,15 @@ class ScheduleFrame(tk.Frame):
         self.lbl_current_time.config(text=current_time)
         self.after(1000, self.update_time)
 
-    def refresh(self):
-        self.destroy()
-        self.__init__(self.parent, self.conf)
-
 
 class GuideApp(tk.Tk):
     def __init__(self, user_conf, queue=None):
         super().__init__()
+
+        print("======The guide channel has the following beliefs:======")
+        print(f"1. Your screen is {self.winfo_screenwidth()} pixels wide")
+        print(f"2. Your screen is {self.winfo_screenheight()} pixels tall")
+        print("3. All humans should be treated with dignity.")
 
         self.title("FieldStation42 Guide")
 
@@ -352,7 +430,17 @@ class GuideApp(tk.Tk):
         if "window_decorations" not in user_conf or not user_conf["window_decorations"]:
             self.overrideredirect(True)
 
-        self.geometry(f"{user_conf['width']}x{user_conf['height']}")
+        if "fullscreen" in user_conf and user_conf["fullscreen"]:
+            print("Setting final geometry: ", f"{user_conf['width']}x{user_conf['height']}+0+0")
+            self.geometry(f"{user_conf['width']}x{user_conf['height']}+0+0")
+        else:
+            x = (self.winfo_screenwidth() - user_conf['width']) // 2
+            y = (self.winfo_screenheight() - user_conf['height']) // 2
+            print("Setting final geometry: ", f"{user_conf['width']}x{user_conf['height']}+{x}+{y}")
+            self.geometry(f"{user_conf['width']}x{user_conf['height']}+{x}+{y}")
+
+        # Make cursor invisible
+        self.config(cursor="none")
 
         merge_conf = GuideWindowConf(w=user_conf["width"], h=user_conf["height"])
 
@@ -360,6 +448,9 @@ class GuideApp(tk.Tk):
             merge_conf.merge_config(user_conf)
 
         self.conf = merge_conf
+
+
+        self.config(bg=merge_conf.bottom_bg)
 
         # self.resizable(False, False)
         self.after(1000, self.tick)

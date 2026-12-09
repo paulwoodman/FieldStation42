@@ -5,15 +5,20 @@ __pycache__/
 
 # my specific stuff
 *.bin
+*.bak
 runtime/
 catalog/
 env/
+local/
 *.kdev4*
 *.kate-swp
 *confs/*.json
 *confs/mine
+osd/osd.json
 fs42/guide_render/static/90s.html
-
+.idea/
+*confs/
+/confs
 # C extensions
 *.so
 

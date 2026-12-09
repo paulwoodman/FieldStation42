@@ -5,13 +5,21 @@ import datetime
 
 sys.path.append(os.getcwd())
 from fs42.station_manager import StationManager
-from fs42.liquid_manager import LiquidManager, ScheduleNotFound
+from fs42.play_point_query import PlayPointQuery
 from fs42.liquid_blocks import LiquidBlock
 from fs42.title_parser import TitleParser
+from fs42.metadata_io import MetadataIO
 
 def normalize_video_title(title):
     custom_patterns = StationManager().server_conf.get("title_patterns", [])
     return TitleParser.parse_title(title, custom_patterns)
+
+
+def metadata_title_for_block(programming_block):
+    content = programming_block.content
+    if content is None or isinstance(content, list):
+        return None
+    return MetadataIO.pick_title(MetadataIO.read(content.path))
 
 
 class PreviewBlock:
@@ -30,7 +38,8 @@ class PreviewBlock:
 
 class ScheduleQuery:
     @staticmethod
-    def query_slot(network_name, when, normalize):
+    def query_slot(network_name, when, normalize, schedule=None):
+        schedule = schedule or PlayPointQuery()
         start_marker = when
         current_marker = start_marker
         next_marker = start_marker
@@ -39,7 +48,7 @@ class ScheduleQuery:
         keep_going = True
 
         while keep_going:
-            programming_block: LiquidBlock = LiquidManager().get_programming_block(network_name, current_marker)
+            programming_block: LiquidBlock = schedule.get_programming_block(network_name, current_marker)
 
             total_duration = programming_block.playback_duration()
             remaining_duration = datetime.timedelta(seconds=total_duration)
@@ -55,9 +64,12 @@ class ScheduleQuery:
                 ends_later = True
 
             _display_title = programming_block.title
+            _meta_title = metadata_title_for_block(programming_block)
 
-            #normalize if explicitely told to
-            if normalize:
+            if _meta_title:
+                _display_title = _meta_title
+            elif normalize:
+                #normalize if explicitely told to
                 _display_title = normalize_video_title(programming_block.title)
 
             _block = PreviewBlock(_display_title)
@@ -95,6 +107,8 @@ class GuideBuilder:
             past_half = False
             start_time = now.replace(minute=0, second=1, microsecond=0)
 
+        schedule = PlayPointQuery()
+
         # each statio is a row
         for station in StationManager().stations:
             if station["hidden"]:
@@ -105,10 +119,10 @@ class GuideBuilder:
                 entries = [placeholder]
             else:
                 try:
-                    entries = ScheduleQuery.query_slot(station["network_name"], start_time, normalize)
-                except ScheduleNotFound:
+                    entries = ScheduleQuery.query_slot(station["network_name"], start_time, normalize, schedule)
+                except Exception:
                     # Create a single block that spans the entire 1.5 hour viewing window (5400 seconds)
-                    placeholder = PreviewBlock("Schedule Not Found", width=5400)
+                    placeholder = PreviewBlock("No programming data available", width=5400)
                     entries = [placeholder]
 
             view["rows"].append(entries)
@@ -134,9 +148,9 @@ class GuideBuilder:
             timings.append(f"{hour_two}:00")
 
         formatted_timings = []
-        # TODO: Add configuration option for 24 vs 12 hour times
+        time_format = StationManager().server_conf["time_format"]
         for timing in timings:
-            formatted = datetime.datetime.strptime(timing, "%H:%M").strftime("%I:%M %p")
+            formatted = datetime.datetime.strptime(timing, "%H:%M").strftime(time_format)
             formatted_timings.append(formatted)
 
         view["timings"] = formatted_timings

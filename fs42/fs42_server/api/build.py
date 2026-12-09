@@ -1,4 +1,5 @@
 import threading
+import traceback
 import uuid
 from fastapi import APIRouter, Request
 from fs42.station_manager import StationManager
@@ -6,6 +7,7 @@ from fs42.catalog_api import CatalogAPI
 from fs42.liquid_manager import LiquidManager
 from fs42.liquid_schedule import LiquidSchedule
 from fs42.catalog import ShowCatalog
+from fs42.build_lock import station_build_lock
 
 router = APIRouter(prefix="/build", tags=["build"])
 
@@ -22,6 +24,11 @@ async def rebuild_catalog(network_name: str, request: Request):
         rebuild_tasks[task_id] = {"status": "starting", "log": ""}
 
     def rebuild_worker():
+        # Clear the fluid file cache dedup set so scan_file_cache runs fresh
+        # for each unique content_dir in this rebuild pass.  Without this, a
+        # second rebuild request in the same server process would silently skip
+        # all directory scans, missing any files added since the first request.
+        ShowCatalog.clear_fluid_cache()
         try:
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "running"
@@ -34,17 +41,19 @@ async def rebuild_catalog(network_name: str, request: Request):
                 to_rebuild = [StationManager().station_by_name(network_name)]
 
             for station in to_rebuild:
-                if station["_has_schedule"]:
-                    with rebuild_tasks_lock:
-                        rebuild_tasks[task_id]["log"] += f"Deleting schedule for {station['network_name']}\n"
-                        LiquidManager().reset_schedule(station, False)
-                    with rebuild_tasks_lock:
-                        rebuild_tasks[task_id]["log"] += f"Deleted schedule {station['network_name']} - rebuilding catalog now.\n"
-                if station["_has_catalog"]:
-                    CatalogAPI.delete_catalog(station)
-                    ShowCatalog(station, rebuild_catalog=True)
-                    with rebuild_tasks_lock:
-                        rebuild_tasks[task_id]["log"] += f"Rebuilt catalog for {station['network_name']}\n"
+                # hold the station's build lock so no schedule build can start between the delete and the rebuild
+                with station_build_lock(station["network_name"]):
+                    if station["_has_schedule"]:
+                        with rebuild_tasks_lock:
+                            rebuild_tasks[task_id]["log"] += f"Deleting schedule for {station['network_name']}\n"
+                        LiquidManager().reset_schedule(station)
+                        with rebuild_tasks_lock:
+                            rebuild_tasks[task_id]["log"] += f"Deleted schedule {station['network_name']} - rebuilding catalog now.\n"
+                    if station["_has_catalog"]:
+                        CatalogAPI.delete_catalog(station)
+                        ShowCatalog(station, rebuild_catalog=True)
+                        with rebuild_tasks_lock:
+                            rebuild_tasks[task_id]["log"] += f"Rebuilt catalog for {station['network_name']}\n"
 
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "done"
@@ -53,13 +62,13 @@ async def rebuild_catalog(network_name: str, request: Request):
                 command_queue = request.app.state.player_command_queue
                 if command_queue:
                     command_queue.put({"command": "reload_data"})
-                else:
-                    LiquidManager().reload_schedules()
+                #else:
+                LiquidManager().reload_schedules()
             
         except Exception as e:
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "error"
-                rebuild_tasks[task_id]["log"] += f"Error: {e}\n"
+                rebuild_tasks[task_id]["log"] += f"Error: {e}\n\nDetailed Error Message:\n{traceback.format_exc()}"
 
     thread = threading.Thread(target=rebuild_worker, daemon=True)
     thread.start()
@@ -105,12 +114,12 @@ async def add_time_to_schedule(amount: str, network_name: str, request: Request)
                 command_queue = request.app.state.player_command_queue
                 if command_queue:
                     command_queue.put({"command": "reload_data"})
-                else:
-                    LiquidManager().reload_schedules()
+
+                LiquidManager().reload_schedules()
         except Exception as e:
             with add_time_tasks_lock:
                 add_time_tasks[task_id]["status"] = "error"
-                add_time_tasks[task_id]["log"] += f"Error: {e}\n"
+                add_time_tasks[task_id]["log"] += f"Error: {e}\n\nDetailed Error Message:\n{traceback.format_exc()}"
 
     thread = threading.Thread(target=add_time_worker, daemon=True)
     thread.start()
@@ -144,7 +153,7 @@ async def rebuild_schedule(network_name: str, request: Request):
 
             for station in to_rebuild:
                 if station["_has_schedule"]:
-                    LiquidManager().reset_schedule(station, True)
+                    LiquidManager().reset_schedule(station)
                     with rebuild_tasks_lock:
                         rebuild_tasks[task_id]["log"] += f"Rebuilt schedule for {station['network_name']}\n"
 
@@ -160,7 +169,7 @@ async def rebuild_schedule(network_name: str, request: Request):
         except Exception as e:
             with rebuild_tasks_lock:
                 rebuild_tasks[task_id]["status"] = "error"
-                rebuild_tasks[task_id]["log"] += f"Error: {e}\n"
+                rebuild_tasks[task_id]["log"] += f"Error: {e}\n\nDetailed Error Message:\n{traceback.format_exc()}"
 
     thread = threading.Thread(target=rebuild_schedule_worker, daemon=True)
     thread.start()

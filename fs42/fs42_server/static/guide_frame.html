@@ -21,7 +21,8 @@
         let guideEndTime = new Date();
         let scrollInterval = null;
         let verticalScrollInterval = null;
-        const autoScrollEnabled = true;
+        let autoScrollEnabled = true; // Will be initialized from localStorage
+        let debugShowFilename = false; // Debug: show raw file name instead of normalized title
         let virtualScrollPosition = 0;
         const TIME_SLOT_WIDTH = 120; // pixels per 30-minute slot
         const SCROLL_SPEED = 0.033; // pixels per second (1 pixel per 30 seconds = slow realistic scroll)
@@ -51,6 +52,13 @@
         }
         
         document.addEventListener('DOMContentLoaded', async function () {
+            // Initialize auto-scroll setting from localStorage
+            const savedSetting = localStorage.getItem('fs42-autoscroll');
+            autoScrollEnabled = savedSetting !== 'false'; // Default to true if not set
+
+            // Initialize debug (show file name) setting from localStorage
+            debugShowFilename = localStorage.getItem('fs42-guide-debug') === 'true';
+
             const content = `
                 <div class="guide-container">
                     <div class="guide-timeline" id="timeline"></div>
@@ -88,7 +96,84 @@
             // Start auto-scroll and time updates
             startTimeUpdate();
             startAutoScroll();
+
+            // Enable the debug toggle (press "d" to switch between title and file name)
+            initDebugToggle();
         });
+
+        function initDebugToggle() {
+            updateDebugIndicator();
+            document.addEventListener('keydown', function (e) {
+                // Ignore if the user is typing into a field
+                const tag = (e.target.tagName || '').toLowerCase();
+                if (tag === 'input' || tag === 'textarea') return;
+
+                if (e.key === 'd' || e.key === 'D') {
+                    toggleDebugFilename();
+                }
+            });
+        }
+
+        // Toggle between normalized titles and raw file names.
+        // Exposed on window so the parent page's button can call it too.
+        function toggleDebugFilename() {
+            setDebugFilename(!debugShowFilename);
+        }
+        window.toggleDebugFilename = toggleDebugFilename;
+
+        function setDebugFilename(enabled) {
+            debugShowFilename = !!enabled;
+            localStorage.setItem('fs42-guide-debug', debugShowFilename);
+            updateDebugIndicator();
+            // Re-render the schedule in place so titles/file names update
+            // immediately, keeping the current vertical scroll position
+            // (the grid has a full-height blank spacer at the top, so we
+            // must preserve scrollTop or the view lands on empty space).
+            refreshScheduleInPlace();
+        }
+        window.setDebugFilename = setDebugFilename;
+
+        // Let the parent page read current state (localStorage is shared, but
+        // this keeps the source of truth in one place).
+        window.isDebugFilename = function () { return debugShowFilename; };
+
+        function updateDebugIndicator() {
+            let indicator = document.getElementById('debug-indicator');
+            if (!debugShowFilename) {
+                if (indicator) indicator.remove();
+                return;
+            }
+            if (!indicator) {
+                indicator = document.createElement('div');
+                indicator.id = 'debug-indicator';
+                indicator.style.cssText =
+                    'position:fixed;bottom:8px;right:8px;z-index:2000;' +
+                    'padding:4px 10px;border-radius:4px;' +
+                    'background:rgba(255,0,0,0.75);color:#fff;' +
+                    'font-family:monospace;font-size:12px;pointer-events:none;';
+                indicator.textContent = 'DEBUG: file names (press "d")';
+                document.body.appendChild(indicator);
+            }
+        }
+
+        async function refreshScheduleInPlace() {
+            const stationsColumn = document.getElementById('stations-column');
+            const guideGridContainer = document.querySelector('.guide-grid-container');
+            const savedTop = stationsColumn ? stationsColumn.scrollTop : 0;
+
+            await loadScheduleData();
+
+            // Restore the scroll position so we don't land on the top blank spacer
+            if (stationsColumn) stationsColumn.scrollTop = savedTop;
+            if (guideGridContainer) guideGridContainer.scrollTop = savedTop;
+        }
+
+        // Return the raw source file name (basename) for a schedule block, if known
+        function getBlockFilename(block) {
+            const path = block.content && (block.content.path || block.content.realpath);
+            if (!path) return null;
+            return path.split(/[\\/]/).pop();
+        }
 
         async function initializeGuide() {
             currentTime = new Date();
@@ -102,7 +187,10 @@
             guideEndTime = new Date(guideStartTime.getTime() + (2 * 60 * 60 * 1000)); // 2 hours total
             
             // Load all stations
-            stations = await window.fs42Common.fetchStationSummary();
+            const allStations = await window.fs42Common.fetchStationSummary();
+
+            // Filter out hidden stations
+            stations = allStations.filter(station => !station.hidden);
 
             // Mark stations with/without schedules
             stations.forEach(station => {
@@ -327,8 +415,11 @@
                 programDiv.classList.add('current-program');
             }
             
-            const title = block.title || 'Untitled';
-            const startTime = blockStart.toLocaleTimeString('en-US', { 
+            let title = block.title || 'Untitled';
+            if (debugShowFilename) {
+                title = getBlockFilename(block) || title;
+            }
+            const startTime = blockStart.toLocaleTimeString('en-US', {
                 hour: '2-digit', 
                 minute: '2-digit',
                 hour12: false 
@@ -407,17 +498,20 @@
             if (verticalScrollInterval) {
                 clearInterval(verticalScrollInterval);
             }
-            
+
             verticalScrollInterval = setInterval(() => {
                 if (autoScrollEnabled) {
                     const stationsColumn = document.getElementById('stations-column');
                     const guideGridContainer = document.querySelector('.guide-grid-container');
-                    
+
                     if (stationsColumn && guideGridContainer) {
                         const maxScroll = stationsColumn.scrollHeight - stationsColumn.clientHeight;
-                        
-                        // Only scroll if there's content to scroll through
-                        if (maxScroll > 0) {
+                        const containerHeight = window.innerHeight - 40;
+                        const stationsHeight = stations.length * 60;
+
+                        // Only scroll if there are enough stations to warrant scrolling
+                        // (stations must fill more than the visible container height)
+                        if (maxScroll > 0 && stationsHeight > containerHeight) {
                             // Get current scroll position
                             const currentScroll = stationsColumn.scrollTop;
                             let nextScroll = currentScroll + VERTICAL_SCROLL_SPEED;

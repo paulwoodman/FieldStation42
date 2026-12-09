@@ -23,6 +23,9 @@ Control your FieldStation42 server with any IR remote using Flirc USB or customi
    - **Channel Up** → Map to `Up Arrow` key
    - **Channel Down** → Map to `Down Arrow` key
    - **Power/Stop** → Map to `End` key
+   - **Direction pad Up / Down** → Map to `Page Up` / `Page Down` (move up/down in the interactive guide and PPV)
+   - **Direction pad Left / Right** → Map to `[` / `]` (move left/right in the interactive guide)
+   - **OK/Select** → Map to `Enter` key
 
 4. **Plug Flirc** into your Raspberry Pi and you're done!
 
@@ -84,6 +87,8 @@ KEY_MAPPINGS = {
 - **Function keys**: `f1` through `f12`
 - **Arrows**: `up`, `down`, `left`, `right`
 - **Navigation**: `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`
+- **Punctuation**: `leftbrace` (`[`), `rightbrace` (`]`), `comma`, `dot`, `minus`, `equal`
+- Any other Linux key name works too: it's the `KEY_` name in lowercase without the prefix (run `sudo evtest` to see them)
 - **Common**: `space`, `enter`, `tab`, `backspace`, `esc`
 - **Modifiers**: `leftshift`, `rightshift`, `leftctrl`, `rightctrl`, `leftalt`, `rightalt`
 
@@ -100,6 +105,41 @@ FS42_HOST = '192.168.1.100'
 FS42_PORT = '8080'
 ```
 
+### Input Device Selection
+
+By default, the remote controller automatically finds your Flirc device. If you have multiple input devices or want to use a specific keyboard, you can specify which one to use:
+
+**Command-line options:**
+```bash
+# List all available input devices
+sudo python3 remote_controller.py --list-devices
+
+# Use a specific device path
+sudo python3 remote_controller.py -d /dev/input/event3
+
+# Use device by index (from --list-devices output)
+sudo python3 remote_controller.py -d 0
+
+# Use device by name pattern (finds first match)
+sudo python3 remote_controller.py -d flirc
+sudo python3 remote_controller.py -d keyboard
+```
+
+**Environment variable:**
+```bash
+# Set device persistently via environment variable
+FS42_INPUT_DEVICE=keyboard sudo python3 remote_controller.py
+
+# Combine with other settings
+FS42_HOST=192.168.1.100 FS42_INPUT_DEVICE=1 sudo python3 remote_controller.py
+```
+
+**How device selection works:**
+1. **Device path** (`/dev/input/event3`) - Uses exact device path
+2. **Device index** (`0`, `1`, `2`) - Uses device at that position in the list
+3. **Name pattern** (`flirc`, `keyboard`) - Finds first device containing that text
+4. **Auto-detect** (default) - Automatically finds Flirc, or uses first available device
+
 ## 📺 Remote Functions
 
 | Function | Default Key | Description |
@@ -111,7 +151,14 @@ FS42_PORT = '8080'
 | **Channel Up** | `Up Arrow` | Next channel |
 | **Channel Down** | `Down Arrow` | Previous channel |
 | **Power/Stop** | `End` | Stop the player |
+| **Navigation Up** (`navigation_up`) | `Page Up` | Move up in the interactive guide / next item in PPV |
+| **Navigation Down** (`navigation_down`) | `Page Down` | Move down in the interactive guide / previous item in PPV |
+| **Navigation Left** (`navigation_left`) | `[` | Move left in the interactive guide (stops at the current time) |
+| **Navigation Right** (`navigation_right`) | `]` | Move right in the interactive guide (up to 24 hours ahead) |
+| **Confirm** (`confirm`) | `Enter` | Tune to the highlighted channel in the guide / play in PPV |
 | **Exit** | `Esc` | Exit remote controller |
+
+The navigation keys only do something on web channels that listen for them: the interactive guide and PPV. They're sent to the server as `POST /player/web/key/{PageUp|PageDown|NavLeft|NavRight|Enter}`.
 
 ### Channel Selection
 - Press **1** → Wait 1 second → Switch to channel 1
@@ -152,6 +199,7 @@ sudo python3 remote_controller.py
 - Check that Flirc USB is plugged in
 - Verify with: `ls /dev/input/event*`
 - Try running with sudo
+- Use `--list-devices` to see all available input devices
 
 ### Remote Not Responding
 1. **Check Flirc programming**: Use Flirc GUI to verify key mappings

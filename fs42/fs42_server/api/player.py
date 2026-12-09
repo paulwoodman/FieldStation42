@@ -1,14 +1,27 @@
 from fastapi import APIRouter, Request, HTTPException
 import json
+import os
 import subprocess
 import shutil
 import re
 import platform
 from fs42.station_manager import StationManager
+from fs42.fs42_server.api.media import PROJECT_ROOT
 
 router = APIRouter(prefix="/player", tags=["player"])
 
+VOLUME_SOCKET = "runtime/volume.socket"
 
+# Percentage the volume changes by on each volume up/down request.
+VOLUME_STEP = 2
+AMIXER = ["amixer", "-M"]
+
+
+def connected_command_queue(request: Request):
+    command_queue = request.app.state.player_command_queue
+    if not command_queue:
+        raise HTTPException(status_code=503, detail="Player command queue is not connected.")
+    return command_queue
 
 @router.get("/info")
 async def get_info():
@@ -214,21 +227,79 @@ async def player_channel(channel: str):
 
 @router.post("/channels/guide")
 async def show_guide(request:Request):
-    command_queue = request.app.state.player_command_queue
+    command_queue = connected_command_queue(request)
     command_queue.put({"command": "guide"})
     return {"status" : "ok"}
+
+
+WEB_KEYS = {"PageUp", "PageDown", "Enter", "NavLeft", "NavRight"}
+
+
+@router.post("/web/key/{key_name}")
+async def send_web_key(key_name: str, request: Request):
+    """Send a navigation key to the web channel that is currently playing."""
+    if key_name not in WEB_KEYS:
+        raise HTTPException(status_code=400, detail=f"Key must be one of: {sorted(WEB_KEYS)}")
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "web_key", "key": key_name})
+    return {"success": True, "key": key_name}
 
 @router.get("/commands/stop")
 @router.post("/commands/stop")
 async def player_stop(request: Request):
-    command_queue = request.app.state.player_command_queue
+    command_queue = connected_command_queue(request)
     command_queue.put({"command": "exit"})
     return {"status": "stopped"}
 
+
+async def _queue_mpv_command(request: Request, action: str):
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "mpv_command", "action": action})
+    return {"status": "ok", "command": "mpv_command", "action": action}
+
+
+@router.get("/mpv/toggle-subtitles")
+@router.post("/mpv/toggle-subtitles")
+async def mpv_toggle_subtitles(request: Request):
+    """Toggle subtitle visibility for the active mpv player."""
+    return await _queue_mpv_command(request, "toggle_subtitles")
+
+
+@router.get("/mpv/cycle-subtitles")
+@router.post("/mpv/cycle-subtitles")
+async def mpv_cycle_subtitles(request: Request):
+    """Cycle through available subtitle tracks for the active mpv player."""
+    return await _queue_mpv_command(request, "cycle_subtitles")
+
+
+@router.get("/mpv/cycle-audio")
+@router.post("/mpv/cycle-audio")
+async def mpv_cycle_audio(request: Request):
+    """Cycle through available audio tracks for the active mpv player."""
+    return await _queue_mpv_command(request, "cycle_audio")
+
+
+@router.post("/parental/digit/{digit}")
+async def parental_digit(request: Request, digit: str):
+    if not digit.isdigit() or len(digit) != 1:
+        raise HTTPException(status_code=400, detail="Digit must be a single number.")
+
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "parental_digit", "digit": digit})
+    return {"handled": True}
+
+
+@router.post("/parental/clear")
+async def parental_clear(request: Request):
+    command_queue = connected_command_queue(request)
+    command_queue.put({"command": "parental_clear"})
+    return {"handled": True}
+
+
 @router.post("/ticker")
 async def show_ticker(request: Request):
+    command_queue = connected_command_queue(request)
     data = await request.json()
-    command_queue = request.app.state.player_command_queue
     command_queue.put({
         "command": "ticker", 
         "message": data.get("message", ""), 
@@ -238,17 +309,33 @@ async def show_ticker(request: Request):
     })
     return {"status": "success"}
 
+
+@router.post("/break-in")
+async def break_in(request: Request):
+    """Interrupt programming with a video, then return to the schedule."""
+    command_queue = connected_command_queue(request)
+    data = await request.json()
+    file_path = (data.get("file_path") or "").strip()
+    if not file_path:
+        raise HTTPException(status_code=400, detail="file_path is required.")
+    resolved = os.path.normpath(os.path.join(PROJECT_ROOT, file_path))
+    if not os.path.isfile(resolved):
+        raise HTTPException(status_code=404, detail=f"File not found: {resolved}")
+    command_queue.put({"command": "break_in", "file_path": resolved})
+    return {"status": "success", "file_path": resolved}
+
+
 @router.get("/volume/up")
 @router.post("/volume/up")
 async def volume_up():
-    """Increase volume by 5%"""
+    """Increase volume by VOLUME_STEP percent"""
     return await _control_volume("up")
 
 
 @router.get("/volume/down")
 @router.post("/volume/down")
 async def volume_down():
-    """Decrease volume by 5%"""
+    """Decrease volume by VOLUME_STEP percent"""
     return await _control_volume("down")
 
 
@@ -269,26 +356,35 @@ async def _control_volume(action: str):
     
     # Try different audio systems in order of preference
     # For WSL, prefer PulseAudio over ALSA since ALSA usually fails
+
+    response = None
+
     if pactl_available:
         try:
-            return await _volume_pulseaudio(action)
+            response = await _volume_pulseaudio(action)
         except Exception as e:
             print(f"pactl failed: {e}")
             
-    if amixer_available:
+    if amixer_available and response is None:
         try:
-            return await _volume_amixer(action)
+            response = await _volume_amixer(action)
         except Exception as e:
             print(f"amixer failed (expected in WSL): {e}")
             
-    if wpctl_available:
+    if wpctl_available and response is None:
         try:
-            return await _volume_wireplumber(action)
+            response = await _volume_wireplumber(action)
         except Exception as e:
             print(f"wpctl failed: {e}")
-    
-    raise HTTPException(status_code=500, detail=f"No supported audio system found or all failed. Available: amixer={amixer_available}, pactl={pactl_available}, wpctl={wpctl_available}")
 
+    if not response:
+        raise HTTPException(status_code=500, detail=f"No supported audio system found or all failed. Available: amixer={amixer_available}, pactl={pactl_available}, wpctl={wpctl_available}")
+
+    as_str = json.dumps(response)
+    with open(VOLUME_SOCKET, "w") as fp:
+        fp.write(as_str)
+
+    return response
 
 async def _volume_amixer(action: str):
     """Control volume using ALSA amixer (most common on Raspberry Pi)"""
@@ -298,7 +394,7 @@ async def _volume_amixer(action: str):
         if action == "up":
             # Check current volume before increasing
             get_status = subprocess.run(
-                ["amixer", "sget", mixer],
+                [*AMIXER, "sget", mixer],
                 capture_output=True, text=True, check=True
             )
             current_vol_match = re.search(r'\[(\d+)%\]', get_status.stdout)
@@ -307,21 +403,21 @@ async def _volume_amixer(action: str):
             # Cap at 100%
             if current_vol >= 100:
                 return {"action": action, "method": "amixer", "status": "capped", "message": "Volume already at maximum (100%)", "volume": "100%"}
-            elif current_vol > 95:
+            elif current_vol > 100 - VOLUME_STEP:
                 # Set to exactly 100% if we're close
-                cmd = ["amixer", "sset", mixer, "100%"]
+                cmd = [*AMIXER, "sset", mixer, "100%"]
                 message = "Volume set to maximum (100%)"
             else:
-                cmd = ["amixer", "sset", mixer, "5%+"]
-                message = "Volume increased by 5%"
+                cmd = [*AMIXER, "sset", mixer, f"{VOLUME_STEP}%+"]
+                message = f"Volume increased by {VOLUME_STEP}%"
         elif action == "down":
-            cmd = ["amixer", "sset", mixer, "5%-"]
-            message = "Volume decreased by 5%"
+            cmd = [*AMIXER, "sset", mixer, f"{VOLUME_STEP}%-"]
+            message = f"Volume decreased by {VOLUME_STEP}%"
         elif action == "mute":
             # For mute, we need to check current state and toggle
             # First get current mute status
             get_status = subprocess.run(
-                ["amixer", "sget", mixer],
+                [*AMIXER, "sget", mixer],
                 capture_output=True, text=True, check=True
             )
             # Check if currently muted - look for [off] in output
@@ -329,7 +425,7 @@ async def _volume_amixer(action: str):
 
             # Toggle: if muted, unmute; if unmuted, mute
             mute_action = "unmute" if is_muted else "mute"
-            cmd = ["amixer", "sset", mixer, mute_action]
+            cmd = [*AMIXER, "sset", mixer, mute_action]
             message = f"Mute {'off' if is_muted else 'on'}"
         else:
             raise ValueError(f"Invalid action: {action}")
@@ -346,7 +442,7 @@ async def _volume_amixer(action: str):
             if action == "up":
                 # Check current volume before increasing
                 get_status = subprocess.run(
-                    ["amixer", "sget", mixer],
+                    [*AMIXER, "sget", mixer],
                     capture_output=True, text=True, check=True
                 )
                 current_vol_match = re.search(r'\[(\d+)%\]', get_status.stdout)
@@ -355,25 +451,25 @@ async def _volume_amixer(action: str):
                 # Cap at 100%
                 if current_vol >= 100:
                     return {"action": action, "method": "amixer", "status": "capped", "message": "Volume already at maximum (100%)", "volume": "100%"}
-                elif current_vol > 95:
+                elif current_vol > 100 - VOLUME_STEP:
                     # Set to exactly 100% if we're close
-                    cmd = ["amixer", "sset", mixer, "100%"]
+                    cmd = [*AMIXER, "sset", mixer, "100%"]
                     message = "Volume set to maximum (100%)"
                 else:
-                    cmd = ["amixer", "sset", mixer, "5%+"]
-                    message = "Volume increased by 5%"
+                    cmd = [*AMIXER, "sset", mixer, f"{VOLUME_STEP}%+"]
+                    message = f"Volume increased by {VOLUME_STEP}%"
             elif action == "down":
-                cmd = ["amixer", "sset", mixer, "5%-"]
-                message = "Volume decreased by 5%"
+                cmd = [*AMIXER, "sset", mixer, f"{VOLUME_STEP}%-"]
+                message = f"Volume decreased by {VOLUME_STEP}%"
             elif action == "mute":
                 # For mute with PCM, check current state and toggle
                 get_status = subprocess.run(
-                    ["amixer", "sget", mixer],
+                    [*AMIXER, "sget", mixer],
                     capture_output=True, text=True, check=True
                 )
                 is_muted = "[off]" in get_status.stdout
                 mute_action = "unmute" if is_muted else "mute"
-                cmd = ["amixer", "sset", mixer, mute_action]
+                cmd = [*AMIXER, "sset", mixer, mute_action]
                 message = f"Mute {'off' if is_muted else 'on'}"
 
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -395,16 +491,16 @@ async def _volume_pulseaudio(action: str):
             # Cap at 100% (PulseAudio uses 65536 as 100%)
             if current_vol >= 100:
                 return {"action": action, "method": "pulseaudio", "status": "capped", "message": "Volume already at maximum (100%)", "volume": "100%"}
-            elif current_vol > 95:
+            elif current_vol > 100 - VOLUME_STEP:
                 # Set to exactly 100%
                 cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "100%"]
                 message = "Volume set to maximum (100%)"
             else:
-                cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"]
-                message = "Volume increased by 5%"
+                cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"+{VOLUME_STEP}%"]
+                message = f"Volume increased by {VOLUME_STEP}%"
         elif action == "down":
-            cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]
-            message = "Volume decreased by 5%"
+            cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"-{VOLUME_STEP}%"]
+            message = f"Volume decreased by {VOLUME_STEP}%"
         elif action == "mute":
             cmd = ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]
             message = "Mute toggled"
@@ -431,11 +527,11 @@ async def _volume_wireplumber(action: str):
         if action == "up":
             # wpctl has a built-in limit option
             # Using --limit=1.0 caps volume at 100%
-            cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.05+", "--limit=1.0"]
-            message = "Volume increased by 5%"
+            cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{VOLUME_STEP / 100}+", "--limit=1.0"]
+            message = f"Volume increased by {VOLUME_STEP}%"
         elif action == "down":
-            cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.05-"]
-            message = "Volume decreased by 5%"
+            cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{VOLUME_STEP / 100}-"]
+            message = f"Volume decreased by {VOLUME_STEP}%"
         elif action == "mute":
             cmd = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]
             message = "Mute toggled"

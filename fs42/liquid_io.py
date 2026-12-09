@@ -1,8 +1,11 @@
 import sqlite3
 import json
+from contextlib import contextmanager
 from datetime import datetime
+from fs42.catalog_entry import CatalogEntry
+from fs42.autobump_agent import AutoBumpAgent
 from fs42.station_manager import StationManager
-from fs42.liquid_blocks import LiquidBlock, LiquidLoopBlock, LiquidClipBlock, LiquidOffAirBlock
+from fs42.liquid_blocks import LiquidBlock, LiquidLoopBlock, LiquidClipBlock, LiquidOffAirBlock, LiquidWebBlock
 from fs42.block_plan import BlockPlanEntry
 from fs42.catalog_api import CatalogAPI
 from fs42.title_parser import TitleParser
@@ -18,11 +21,23 @@ class LiquidIO:
         self.db_path = StationManager().server_conf["db_path"]
         self._init_liquid_table()
 
+    @contextmanager
+    def _get_connection(self):
+        connection = sqlite3.connect(self.db_path)
+        try:
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def _init_liquid_table(self):
         """
         Creates a database table to hold liquid data.
         """
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
             cursor.execute("""CREATE TABLE IF NOT EXISTS liquid_blocks (
                                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -43,6 +58,9 @@ class LiquidIO:
                             ON liquid_blocks(station)""")
             cursor.execute("""CREATE INDEX IF NOT EXISTS idx_liquid_blocks_station_time
                             ON liquid_blocks(station, start_time, end_time)""")
+            # Supports window queries that span every station (see query_all_liquid_blocks)
+            cursor.execute("""CREATE INDEX IF NOT EXISTS idx_liquid_blocks_time
+                            ON liquid_blocks(start_time, end_time)""")
 
             cursor.close()
             connection.commit()
@@ -51,7 +69,7 @@ class LiquidIO:
         """
         Retrieve liquid blocks from the database for a given station.
         """
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
             cursor.execute("SELECT * FROM liquid_blocks WHERE station = ? ORDER BY start_time", (station_name,))
             rows = cursor.fetchall()
@@ -79,7 +97,7 @@ class LiquidIO:
             return liquid_blocks
 
     def query_liquid_blocks(self, station_name: str, start: str, end: str) -> list[LiquidBlock]:
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
             cursor.execute(
                 "SELECT * FROM liquid_blocks WHERE station = ? AND start_time < ? AND end_time > ? ORDER BY start_time",
@@ -109,11 +127,78 @@ class LiquidIO:
 
             return liquid_blocks
 
+    def get_liquid_block_at(self, station_name: str, when: datetime) -> LiquidBlock | None:
+        ts = when.isoformat(sep=" ")
+        with self._get_connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM liquid_blocks WHERE station = ? AND start_time <= ? AND end_time >= ? "
+                "ORDER BY start_time DESC LIMIT 1",
+                (station_name, ts, ts),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        content_json = json.loads(row[9]) if row[9] else None
+        content_ids = []
+        if content_json:
+            content_ids = content_json if isinstance(content_json, list) else [content_json]
+        content_cache = CatalogAPI.get_entries_by_ids(content_ids) if content_ids else {}
+        return LiquidIO._build_block_from_row(row, content_cache)
+
+    def get_liquid_extents(self, station_name: str) -> tuple[datetime | None, datetime | None]:
+        with self._get_connection() as connection:
+            start, end = connection.execute(
+                "SELECT MIN(start_time), MAX(end_time) FROM liquid_blocks WHERE station = ?",
+                (station_name,),
+            ).fetchone()
+        if start is None:
+            return (None, None)
+        return (datetime.fromisoformat(start), datetime.fromisoformat(end))
+
+    def prune_liquid_blocks(self, ended_before: datetime) -> int:
+        with self._get_connection() as connection:
+            cursor = connection.execute(
+                "DELETE FROM liquid_blocks WHERE end_time < ?",
+                (ended_before.isoformat(sep=" "),),
+            )
+            return cursor.rowcount
+
+    def query_all_liquid_blocks(self, start: str, end: str) -> dict[str, list[LiquidBlock]]:
+
+        with self._get_connection() as connection:
+            cursor = connection.cursor()
+            cursor.execute(
+                "SELECT * FROM liquid_blocks WHERE start_time < ? AND end_time > ? ORDER BY station, start_time",
+                (end, start),
+            )
+            rows = cursor.fetchall()
+            cursor.close()
+
+            # Collect content IDs across every station for one batch lookup
+            content_ids = set()
+            for row in rows:
+                content_json = json.loads(row[9]) if row[9] else None
+                if content_json:
+                    if isinstance(content_json, list):
+                        content_ids.update(content_json)
+                    else:
+                        content_ids.add(content_json)
+
+            content_cache = CatalogAPI.get_entries_by_ids(list(content_ids)) if content_ids else {}
+
+            by_station = {}
+            for row in rows:
+                block = LiquidIO._build_block_from_row(row, content_cache)
+                by_station.setdefault(row[1], []).append(block)
+
+            return by_station
+
     def put_liquid_blocks(self, station_name: str, liquid_blocks: list[LiquidBlock]):
         """
         Store liquid blocks in the database.
         """
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
 
             for block in liquid_blocks:
@@ -154,7 +239,7 @@ class LiquidIO:
             connection.commit()
 
     def delete_liquid_blocks(self, station_name: str):
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
             cursor.execute("DELETE FROM liquid_blocks WHERE station = ?", (station_name,))
             cursor.close()
@@ -196,7 +281,10 @@ class LiquidIO:
                         if cached_entry:
                             content_obj.append(cached_entry)
                     else:
-                        content_obj.append(CatalogAPI.get_entry_by_id(int(entry)))  
+                        content_obj.append(CatalogAPI.get_entry_by_id(int(entry)))
+        elif _liquid_type == "LiquidWebBlock":
+            jobj = next((j for j in _plan_json if AutoBumpAgent.is_autobump_url(j["path"])), _plan_json[0])
+            content_obj = CatalogEntry(jobj["path"], jobj["duration"], AutoBumpAgent.tag_str)
 
         main_normal = StationManager().server_conf.get("normalize_titles", True)
         the_title = _title
@@ -219,7 +307,7 @@ class LiquidIO:
 
         plans = []
         for p in _plan_json:
-            plans.append(BlockPlanEntry(p["path"], p["skip"], p["duration"], p["is_stream"]))
+            plans.append(BlockPlanEntry(p["path"], p["skip"], p["duration"], p["is_stream"], p.get("content_type", "feature"), p.get("media_type", "video")))
         block.plan = plans
         return block
 
@@ -234,6 +322,8 @@ class LiquidIO:
                 return LiquidClipBlock(*args)
             case "LiquidLoopBlock":
                 return LiquidLoopBlock(*args)
+            case "LiquidWebBlock":
+                return LiquidWebBlock(*args)
             case _:
                 raise ValueError(f"Unknown liquid type: {liquid_type}")
 
@@ -241,7 +331,7 @@ class LiquidIO:
         """
         Search liquid blocks by title for a given station.
         """
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
             cursor.execute(
                 "SELECT * FROM liquid_blocks WHERE station = ? AND title LIKE ? ORDER BY start_time", 
@@ -261,7 +351,7 @@ class LiquidIO:
         Search liquid blocks by title across all stations.
         Returns a dictionary with station names as keys and lists of blocks as values.
         """
-        with sqlite3.connect(self.db_path) as connection:
+        with self._get_connection() as connection:
             cursor = connection.cursor()
             cursor.execute(
                 "SELECT * FROM liquid_blocks WHERE title LIKE ? ORDER BY station, start_time", 
